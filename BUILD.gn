@@ -129,6 +129,42 @@ action("build_typescript_pack") {
   outputs = [ "${target_out_dir}/ohos-typescript-4.9.5-r4.tgz" ]
 }
 
+# ATS variant of the compiler (.ats/.d.ats support, built via
+# build-time source injection; see scripts/build/atsVariant.mjs).
+# Rebuilds the variant tarball via `npm run pack:ats` and copies it into
+# the target out dir. The sources below drive GN/Ninja staleness: any
+# change to the injected compiler files, the injection rules, or the
+# packaging config re-runs the action so stale tarballs are never
+# delivered.
+ats_variant_sources = [
+  "Herebyfile.mjs",
+  "package.json",
+  "scripts/build/atsPack.mjs",
+  "scripts/build/atsVariant.mjs",
+  "scripts/build/nodePerformanceShim.cjs",
+  "scripts/dtsBundler.mjs",
+  "src/compiler/checker.ts",
+  "src/compiler/moduleNameResolver.ts",
+  "src/compiler/moduleSpecifiers.ts",
+  "src/compiler/ohApi.ts",
+  "src/compiler/parser.ts",
+  "src/compiler/program.ts",
+  "src/compiler/resolutionCache.ts",
+  "src/compiler/types.ts",
+  "src/compiler/utilities.ts",
+  "src/compiler/watchUtilities.ts",
+]
+
+action("build_typescript_ats") {
+  sources = ats_variant_sources
+  script = "compile_typescript_ats.py"
+  args = [
+    rebase_path(get_path_info("./", "abspath")),
+    rebase_path("${target_out_dir}"),
+  ]
+  outputs = [ "${target_out_dir}/ohos-typescript-ats.tgz" ]
+}
+
 ohos_prebuilt_etc("build_typescript_etc") {
   deps = [
     ":build_typescript",
