@@ -12,6 +12,7 @@ import { runConsoleTests, refBaseline, localBaseline, refRwcBaseline, localRwcBa
 import { buildProject as realBuildProject, cleanProject, watchProject } from "./scripts/build/projects.mjs";
 import { localizationDirectories } from "./scripts/build/localization.mjs";
 import cmdLineOptions from "./scripts/build/options.mjs";
+import { createAtsVariantPlugin, patchTypescriptDts } from "./scripts/build/atsVariant.mjs";
 import esbuild from "esbuild";
 import { fileURLToPath } from "url";
 
@@ -193,6 +194,7 @@ async function runDtsBundler(entrypoint, output) {
  * @property {string[]} [external]
  * @property {boolean} [exportIsTsObject]
  * @property {boolean} [treeShaking]
+ * @property {import("esbuild").Plugin[]} [extraPlugins]
  */
 function createBundler(entrypoint, outfile, taskOptions = {}) {
     const getOptions = memoize(async () => {
@@ -255,7 +257,8 @@ function createBundler(entrypoint, outfile, taskOptions = {}) {
                             await fs.promises.writeFile(outfile, contents);
                         });
                     },
-                }
+                },
+                ...(taskOptions.extraPlugins ?? []),
             ]
         };
 
@@ -286,7 +289,10 @@ function createBundler(entrypoint, outfile, taskOptions = {}) {
             // We reference `__copyProps` to ensure the final bundle doesn't have any unreferenced code.
             const toCommonJsRegExp = /var __toCommonJS .*/;
             const toCommonJsRegExpReplacement = "var __toCommonJS = (mod) => (__copyProps, mod); // Modified helper to skip setting __esModule.";
+            // Append rather than overwrite so `extraPlugins` (e.g. the ATS
+            // source-injection plugin) keep working for exportIsTsObject targets.
             options.plugins = [
+                ...options.plugins,
                 {
                     name: "post-process",
                     setup: build => {
@@ -432,6 +438,52 @@ const { main: tsc, watch: watchTsc } = entrypointBuildTask({
 });
 export { tsc, watchTsc };
 
+// ATS variant of the command-line compiler.
+//
+// The variant bundles directly from `src/tsc/tsc.ts` with the ATS source
+// patches injected in memory (see scripts/build/atsVariant.mjs); the on-disk
+// sources and the regular `built/local/tsc.js` are unaffected. Default
+// libraries are copied next to the variant so it can locate them relative
+// to its own executing path.
+const atsBundler = createBundler(
+    "./src/tsc/tsc.ts",
+    "./built/local-ats/tsc.js",
+    {
+        // Ensure we never drop any dead code, which might be helpful while debugging.
+        treeShaking: false,
+        // These are directly imported via import statements and should not be bundled.
+        external: [
+            "json5",
+        ],
+        extraPlugins: [createAtsVariantPlugin()],
+    }
+);
+
+const tscAts = task({
+    name: "tsc-ats",
+    description: "Builds the ATS variant of the command-line compiler (.ats/.d.ats support)",
+    dependencies: [generateDiagnostics, generateLibs, localize],
+    run: async () => {
+        await atsBundler.build();
+        // The variant resolves its default libraries and localized diagnostics
+        // relative to its own location, so mirror them into the variant
+        // output directory.
+        const outDir = "./built/local-ats";
+        await fs.promises.mkdir(outDir, { recursive: true });
+        const libFiles = (await fs.promises.readdir("./built/local")).filter(f => /^lib.*\.d\.ts$/.test(f));
+        for (const libFile of libFiles) {
+            await fs.promises.copyFile(`./built/local/${libFile}`, `${outDir}/${libFile}`);
+        }
+        for (const locale of localizationDirectories) {
+            const srcDir = `./built/local/${locale}`;
+            const destDir = `${outDir}/${locale}`;
+            await fs.promises.mkdir(destDir, { recursive: true });
+            await fs.promises.copyFile(`${srcDir}/diagnosticMessages.generated.json`, `${destDir}/diagnosticMessages.generated.json`);
+        }
+    },
+});
+export { tscAts };
+
 
 const { main: services, build: buildServices, watch: watchServices } = entrypointBuildTask({
     name: "services",
@@ -460,10 +512,48 @@ export const dtsServices = task({
     dependencies: [buildServices],
     run: async () => {
         if (needsUpdate("./built/local/typescript/tsconfig.tsbuildinfo", ["./built/local/typescript.d.ts", "./built/local/typescript.internal.d.ts"])) {
-            runDtsBundler("./built/local/typescript/typescript.d.ts", "./built/local/typescript.d.ts");
+            // Await the (async) bundler so downstream tasks observe completed
+            // declarations instead of racing with the dtsBundler child process.
+            await runDtsBundler("./built/local/typescript/typescript.d.ts", "./built/local/typescript.d.ts");
         }
     },
 });
+
+// ATS variant of the typescript.js library API.
+//
+// Migration tooling consumes the compiler through the `ohos-typescript`
+// module (createSourceFile / createProgram / TypeChecker / module
+// resolution), so the variant must also ship an API build. The bundle
+// reuses the same source-injection plugin; `exportIsTsObject` wrapping
+// and post-processing are identical to the regular library build.
+const atsServicesBundler = createBundler(
+    "./src/typescript/typescript.ts",
+    "./built/local-ats/typescript.js",
+    {
+        exportIsTsObject: true,
+        // Ensure we never drop any dead code, which might be helpful while debugging.
+        treeShaking: false,
+        // These are directly imported via import statements and should not be bundled.
+        external: [
+            "json5",
+        ],
+        extraPlugins: [createAtsVariantPlugin()],
+    }
+);
+
+const typescriptAts = task({
+    name: "typescript-ats",
+    description: "Builds the ATS variant of the typescript.js library API and declarations",
+    dependencies: [generateDiagnostics, dtsServices],
+    run: async () => {
+        await atsServicesBundler.build();
+        // The bundled public declarations come from the regular (unpatched)
+        // build, so patch the Extension enum to match the variant runtime.
+        const dts = await fs.promises.readFile("./built/local/typescript.d.ts", "utf-8");
+        await fs.promises.writeFile("./built/local-ats/typescript.d.ts", patchTypescriptDts(dts));
+    },
+});
+export { typescriptAts };
 
 
 const { main: tsserver, watch: watchTsserver } = entrypointBuildTask({
