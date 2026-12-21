@@ -13,13 +13,57 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import contextlib
 import os
 import shutil
 import sys
 import subprocess
+import time
+
+try:
+    import fcntl
+except ImportError:
+    fcntl = None
 
 
 ATS_TARBALL_NAME = "ohos-typescript-ats.tgz"
+ATS_LOCK_NAME = ".ats_build.lock"
+
+
+@contextlib.contextmanager
+def serialized_ats_build(source_path):
+    """Serialize pack:ats runs from concurrent toolchain instances.
+
+    This action is instantiated once per toolchain (clang_x64 and
+    mingw_x86_64 both reach it via ets2panda/linter:build_linter), and
+    every instance runs hereby/esbuild in the same source directory.
+    Unserialized runs race on the shared built/ outputs and corrupt
+    them (e.g. "Expected exactly one match for __toCommonJS" from the
+    Herebyfile post-process reading a partially rewritten bundle). The
+    lock covers dependency installation, the pack run and the tarball
+    copy. flock is released by the kernel when the holder exits, so an
+    interrupted build never leaves a stale lock behind. On platforms
+    without fcntl the lock is a no-op and behavior is unchanged.
+    """
+    if fcntl is None:
+        yield
+        return
+    built_dir = os.path.join(source_path, "built")
+    os.makedirs(built_dir, exist_ok=True)
+    lock_path = os.path.join(built_dir, ATS_LOCK_NAME)
+    lock_fd = os.open(lock_path, os.O_CREAT | os.O_WRONLY, 0o644)
+    try:
+        try:
+            fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            print("another pack:ats run holds %s; waiting..." % lock_path)
+            started = time.monotonic()
+            fcntl.flock(lock_fd, fcntl.LOCK_EX)
+            print("acquired ATS build lock after %.1fs" % (time.monotonic() - started))
+        yield
+    finally:
+        fcntl.flock(lock_fd, fcntl.LOCK_UN)
+        os.close(lock_fd)
 
 
 def ensure_node_modules(source_path):
@@ -90,11 +134,12 @@ def build_ats_tarball(source_path):
 def main(args):
     source_path = args[0]
     dest_out_path = args[1]
-    tarball = build_ats_tarball(source_path)
-    if not os.path.exists(dest_out_path):
-        os.makedirs(dest_out_path)
-    shutil.copy(tarball, os.path.join(dest_out_path, ATS_TARBALL_NAME))
-    print("copied %s to %s" % (tarball, os.path.join(dest_out_path, ATS_TARBALL_NAME)))
+    with serialized_ats_build(source_path):
+        tarball = build_ats_tarball(source_path)
+        if not os.path.exists(dest_out_path):
+            os.makedirs(dest_out_path)
+        shutil.copy(tarball, os.path.join(dest_out_path, ATS_TARBALL_NAME))
+        print("copied %s to %s" % (tarball, os.path.join(dest_out_path, ATS_TARBALL_NAME)))
 
 
 if __name__ == '__main__':
